@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "A Query Development Kit for ClickHouse: build SQL and DDL in Python, run it, get rows back. Not an ORM."
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Ravi Singh" }]
 requires-python = ">=3.9"
 dependencies = []            # zero runtime dependencies, on purpose
 keywords = ["clickhouse", "sql", "query-builder", "ddl", "analytics"]
@@ -17,6 +18,11 @@ classifiers = [
   "Topic :: Database",
   "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/rsingh-aiborne/clickhouse-qdk"
+Source = "https://github.com/rsingh-aiborne/clickhouse-qdk"
+Issues = "https://github.com/rsingh-aiborne/clickhouse-qdk/issues"
 
 [project.optional-dependencies]
 grpc = ["grpcio>=1.50", "protobuf>=4.25"]

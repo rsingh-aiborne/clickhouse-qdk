@@ -1,0 +1,37 @@
+# Publishes to PyPI when a version tag is pushed:  git tag v0.1.0 && git push origin v0.1.0
+# Uses PyPI Trusted Publishing (no tokens). One-time setup on pypi.org:
+#   Account -> Publishing -> Add a pending publisher
+#   project: clickhouse-qdk | owner: rsingh-aiborne | repo: clickhouse-qdk
+#   workflow: publish.yml   | environment: pypi
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --python ${{ matrix.python }} --with pytest --with grpcio --with protobuf python -m pytest -q
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # lets PyPI verify this workflow instead of using a token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Check tag matches package version
+        run: |
+          version=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          test "v$version" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v$version"; exit 1; }
+      - run: uv build
+      - uses: pypa/gh-action-pypi-publish@release/v1

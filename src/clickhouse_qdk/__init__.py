@@ -15,6 +15,6 @@ from .select import CTE, Delete, Insert, Select, SetQuery, Subquery, Update, del
 from .tables import Column, Index, Projection, Table, TableRef, table
 from .transport import HttpTransport
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [n for n in dir() if not n.startswith("_")]

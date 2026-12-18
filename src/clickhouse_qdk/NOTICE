@@ -1,0 +1,2 @@
+_proto/clickhouse_grpc_pb2.py is generated from ClickHouse's public clickhouse_grpc.proto
+(https://github.com/ClickHouse/ClickHouse, Apache License 2.0).

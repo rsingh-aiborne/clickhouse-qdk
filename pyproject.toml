@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clickhouse-qdk"
+version = "0.1.0"
+description = "A Query Development Kit for ClickHouse: build SQL and DDL in Python, run it, get rows back. Not an ORM."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []            # zero runtime dependencies, on purpose
+keywords = ["clickhouse", "sql", "query-builder", "ddl", "analytics"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Topic :: Database",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+grpc = ["grpcio>=1.50", "protobuf>=4.25"]
+dev = ["pytest>=7", "grpcio>=1.50", "protobuf>=4.25"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clickhouse_qdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

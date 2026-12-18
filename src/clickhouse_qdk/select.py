@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from .errors import CompileError
 from .expr import (Alias, ColumnRef, Ctx, Expr, Queryable, Raw, Statement, as_expr, join_conditions,
@@ -37,7 +37,7 @@ def _name_sql(target: Any) -> str:
     raise CompileError(f"not a table: {target!r}")
 
 
-class _NamedTable:
+class NamedTable:
     """A table given as a plain string."""
 
     def __init__(self, name: str):
@@ -50,10 +50,18 @@ class _NamedTable:
 
 def _source(t: Any) -> Any:
     if isinstance(t, str):
-        return _NamedTable(t)
+        return NamedTable(t)
     if hasattr(t, "_from_sql"):
         return t
     raise CompileError(f"cannot use {t!r} in FROM/JOIN (expected Table, table(), CTE, subquery or str)")
+
+
+class JoinSpec(NamedTuple):
+    kind: str                     # INNER, LEFT, RIGHT, FULL, CROSS
+    strictness: Optional[str]     # ANY, ALL, ASOF, SEMI, ANTI or None
+    target: Any
+    on: Optional[Expr]
+    using: Optional[List[str]]
 
 
 def _output_names(cols: Sequence[Expr]) -> List[str]:
@@ -95,6 +103,11 @@ class _Composable(Queryable):
     def _names(self) -> List[str]:  # pragma: no cover - abstract
         return []
 
+    @property
+    def names(self) -> List[str]:
+        """Output column names, in order (alias, column name, or the expression's SQL)."""
+        return self._names()
+
 
 class Select(_Composable):
     def __init__(self, *columns: Any):
@@ -131,6 +144,59 @@ class Select(_Composable):
             self._add_cte(inner)
         if cte.name not in [c.name for c in self._ctes]:
             self._ctes.append(cte)
+
+    # ---- introspection (read-only views, for policies/linters/tooling) --
+    @property
+    def source(self) -> Any:
+        """The FROM target (Table class, TableRef, CTE, Subquery, NamedTable) or None."""
+        return self._from
+
+    @property
+    def joins(self) -> List["JoinSpec"]:
+        return [JoinSpec(*j) for j in self._joins]
+
+    @property
+    def ctes(self) -> List[CTE]:
+        return list(self._ctes)
+
+    @property
+    def conditions(self) -> List[Expr]:
+        """WHERE conditions (AND-combined)."""
+        return list(self._where)
+
+    def sources(self) -> List[Any]:
+        """FROM target followed by every JOIN target."""
+        return ([self._from] if self._from is not None else []) + [j[2] for j in self._joins]
+
+    def map_sources(self, fn: Any) -> "Select":
+        """Return a copy where every FROM/JOIN target ``t`` is replaced by ``fn(t)``.
+
+        The building block for row-level policies: wrap a table in a filtered subquery, swap a table
+        for a CTE, redirect to a staging table... CTEs introduced by ``fn`` join the WITH clause and
+        CTEs no longer referenced are dropped from it.
+        """
+        new = self._clone()
+        replaced = []
+        if new._from is not None:
+            target = fn(new._from)
+            if target is not new._from:
+                replaced.append(new._from)
+                new._from = _source(target)
+        joins = []
+        for kind, strict, target, on, using in new._joins:
+            mapped = fn(target)
+            if mapped is not target:
+                replaced.append(target)
+                target = _source(mapped)
+            joins.append((kind, strict, target, on, using))
+        new._joins = joins
+        if replaced:
+            still_used = {id(t) for t in new.sources()}
+            new._ctes = [c for c in new._ctes if not any(c is r for r in replaced) or id(c) in still_used]
+            for t in new.sources():
+                if isinstance(t, CTE):
+                    new._add_cte(t)
+        return new
 
     # ---- clauses -------------------------------------------------------
     def select(self, *columns: Any) -> "Select":
@@ -302,7 +368,10 @@ class Select(_Composable):
         if with_ctes and self._ctes:
             parts.append("WITH " + ", ".join(
                 f"{quote_ident(c.name)} AS ({_sql_no_with(c.query, ctx)})" for c in self._ctes))
-        cols = ", ".join(c._sql(ctx) for c in self._cols) or "*"
+        items = self._cols
+        if not items and hasattr(self._from, "_select_all_columns"):
+            items = list(self._from._select_all_columns())  # the table decides what an empty SELECT means
+        cols = ", ".join(c._sql(ctx) for c in items) or "*"
         parts.append(f"SELECT {'DISTINCT ' if self._distinct else ''}{cols}")
         if self._from is not None:
             parts.append("FROM " + self._from._from_sql(ctx) + (" FINAL" if self._final else ""))
@@ -458,7 +527,9 @@ class Insert(Statement):
                         raise CompileError(f"row has {len(row)} values for {len(cols)} columns: {row!r}")
                     cells = [wrap(v)._sql(ctx) for v in row]
                 lines.append("(" + ", ".join(cells) + ")")
-            sql = f"{head} (" + ", ".join(quote_ident(c) for c in cols) + ") VALUES\n" + ",\n".join(lines)
+            # SETTINGS must precede VALUES (after VALUES everything is data)
+            settings = (" " + _settings_sql(self._settings)) if self._settings else ""
+            return f"{head} (" + ", ".join(quote_ident(c) for c in cols) + f"){settings} VALUES\n" + ",\n".join(lines)
         if self._settings:
             sql += "\n" + _settings_sql(self._settings)
         return sql
@@ -472,6 +543,11 @@ class Update(Statement):
         self._set: List[Tuple[str, Expr]] = []
         self._where: List[Expr] = []
         self._all = False
+
+    @property
+    def table(self) -> Any:
+        """The target table, as given."""
+        return self._table
 
     def _clone(self) -> "Update":
         new = copy.copy(self)
@@ -512,6 +588,11 @@ class Delete(Statement):
         self._table, self._lightweight = table, lightweight
         self._where: List[Expr] = []
         self._all = False
+
+    @property
+    def table(self) -> Any:
+        """The target table, as given."""
+        return self._table
 
     def _clone(self) -> "Delete":
         new = copy.copy(self)

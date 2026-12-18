@@ -151,6 +151,15 @@ class ColumnNamespace:
     def keys(self):
         return self._items.keys()
 
+    def values(self):
+        return self._items.values()
+
+    def items(self):
+        return self._items.items()
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._items.get(name, default)
+
 
 class TableRef:
     """A table usable in FROM/JOIN, optionally aliased. ``table("events")`` makes an ad-hoc one."""

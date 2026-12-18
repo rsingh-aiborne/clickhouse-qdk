@@ -70,23 +70,41 @@ pip install clickhouse-qdk
 
 ## Transports
 
-| URL | Transport | Install |
-|---|---|---|
-| `http://user:pw@host:8123/db`, `https://…` | `HttpTransport` (stdlib) | nothing |
-| `grpc://user:pw@host:9100/db`, `grpcs://…` | `GrpcTransport` (server needs `<grpc_port>`) | `pip install "clickhouse-qdk[grpc]"` |
+| URL | Sync (`Client`) | Async (`AsyncClient`) | Install |
+|---|---|---|---|
+| `http://user:pw@host:8123/db`, `https://…` | `HttpTransport` (stdlib) | `AsyncHttpTransport` | nothing / `"clickhouse-qdk[aiohttp]"` |
+| `grpc://user:pw@host:9100/db`, `grpcs://…` | `GrpcTransport` | `AsyncGrpcTransport` (`grpc.aio`) | `"clickhouse-qdk[grpc]"` (server needs `<grpc_port>`) |
 
 ```python
-client = Client.from_url("grpc://default:@localhost:9100/mydb")        # or Client(GrpcTransport(...))
+client = Client.from_url("grpc://default:@localhost:9100/mydb")
+
+async with AsyncClient.from_url("grpc://default:@localhost:9100/mydb") as db:
+    rows = (await db.execute(select(User.id).from_(User))).dicts()
+    await db.insert(User, rows)
 ```
 
-A transport is any object with `send(sql, settings, query_id) -> bytes` and `close()`, so you can add your own.
-Both bundled transports are synchronous; `await client.aexecute(...)` runs the call in a worker thread
-(a `grpc.aio` transport is on the roadmap).
+`AsyncClient` has the same methods as `Client` (`execute`, `scalar`, `insert`, `ping`, `on_query`) with the same
+retry rules. A transport is any object with `send(sql, settings, query_id) -> bytes` and `close()` (coroutines for
+async), so you can add your own. The `database` and `session_id` settings are honoured by every transport.
+
+## Rewriting queries (policies, tenancy, redirects)
+
+`Select` exposes read-only `source`, `sources()`, `joins`, `ctes` and `conditions`, and
+`map_sources(fn)` returns a copy with every FROM/JOIN target replaced by `fn(target)`:
+
+```python
+def tenant_only(target):
+    if isinstance(target, type) and issubclass(target, Table) and "org_id" in target.__table__.columns:
+        return select("*").from_(target).where(target.c.org_id == current_org()).subquery(target.__table__.name)
+    return target
+
+safe = query.map_sources(tenant_only)   # also recurse into CTE/Subquery targets if you need to
+```
 
 ## Status
 
-Alpha (0.1). 44 tests: pure SQL, fake-transport client tests, SQL executed through `clickhouse-local`, and
-**both HTTP and gRPC against a live ClickHouse 26.x server** (enable with `QDK_TEST_HTTP_URL` /
+Alpha (0.2). 55 tests: pure SQL, fake-transport sync and async client tests, SQL executed through `clickhouse-local`, and
+**HTTP and gRPC, sync and async, against a live ClickHouse 26.x server** (enable with `QDK_TEST_HTTP_URL` /
 `QDK_TEST_GRPC_URL`; they skip when unset). Verified on Python 3.9, 3.10 and 3.12.
 
 ## License

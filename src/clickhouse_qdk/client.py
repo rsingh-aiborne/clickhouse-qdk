@@ -1,4 +1,9 @@
-"""Client: render -> send -> parse, with retries and an observability hook. Nothing else."""
+"""Clients: render -> send -> parse, with retries and an observability hook. Nothing else.
+
+``Client`` is synchronous; ``AsyncClient`` is the same API with ``await`` and needs an async transport
+(``AsyncGrpcTransport`` or ``AsyncHttpTransport``). All rendering, parsing and retry *decisions* live in
+``_ClientCore`` so both behave identically.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +17,7 @@ import re
 import time
 import urllib.parse
 import uuid
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from .errors import ClickHouseError, CompileError, QDKError, ResultTooLarge, TransportError
 from .expr import Statement, Expr, quote_ident, render_sql
@@ -28,7 +33,7 @@ _FORMAT_RE = re.compile(r"\bFORMAT\s+\w+\s*;?\s*$", re.I)
 
 
 class QueryEvent(NamedTuple):
-    """Passed to every ``Client.on_query`` hook once per execute() call."""
+    """Passed to every ``on_query`` hook once per execute() call."""
     sql: str
     duration_ms: float
     ok: bool
@@ -58,7 +63,35 @@ def _json_default(o: Any) -> Any:
     raise CompileError(f"cannot JSON-encode {type(o).__name__} for insert")
 
 
-class Client:
+def _parse_url(url: str, asynchronous: bool) -> Any:
+    u = urllib.parse.urlparse(url)
+    common = dict(host=u.hostname or "localhost", user=urllib.parse.unquote(u.username or "default"),
+                  password=urllib.parse.unquote(u.password or ""), database=u.path.lstrip("/") or None,
+                  secure=u.scheme.endswith("s"))
+    if u.scheme in ("http", "https"):
+        port = u.port or (8443 if common["secure"] else 8123)
+        if asynchronous:
+            from .async_http_transport import AsyncHttpTransport
+
+            return AsyncHttpTransport(port=port, **common)
+        return HttpTransport(port=port, **common)
+    if u.scheme in ("grpc", "grpcs"):
+        from .grpc_transport import AsyncGrpcTransport, GrpcTransport  # lazy: grpcio is an optional extra
+
+        return (AsyncGrpcTransport if asynchronous else GrpcTransport)(port=u.port or 9100, **common)
+    raise ValueError("url scheme must be http, https, grpc or grpcs")
+
+
+class _Prepared(NamedTuple):
+    sql: str          # rendered statement (what hooks see)
+    body: str         # what is sent (may carry a FORMAT clause)
+    read: bool
+    settings: Dict[str, Any]
+    query_id: str
+    parse: bool
+
+
+class _ClientCore:
     def __init__(self, transport: Any, *, retries: int = 3, backoff: float = 0.2, max_backoff: float = 2.0,
                  retry_writes: bool = False, settings: Optional[Dict[str, Any]] = None,
                  slow_query_ms: Optional[float] = None, convert_types: bool = True):
@@ -69,23 +102,6 @@ class Client:
         self.slow_query_ms = slow_query_ms
         self.convert_types = convert_types
         self._hooks: List[Callable[[QueryEvent], None]] = []
-
-    @classmethod
-    def from_url(cls, url: str, **kwargs: Any) -> "Client":
-        """``http[s]://user:pass@host:8123/db`` or ``grpc[s]://user:pass@host:9100/db`` (needs the grpc extra)."""
-        u = urllib.parse.urlparse(url)
-        common = dict(host=u.hostname or "localhost", user=urllib.parse.unquote(u.username or "default"),
-                      password=urllib.parse.unquote(u.password or ""), database=u.path.lstrip("/") or None,
-                      secure=u.scheme.endswith("s"))
-        if u.scheme in ("http", "https"):
-            transport: Any = HttpTransport(port=u.port or (8443 if common["secure"] else 8123), **common)
-        elif u.scheme in ("grpc", "grpcs"):
-            from .grpc_transport import GrpcTransport  # lazy: grpcio is an optional extra
-
-            transport = GrpcTransport(port=u.port or 9100, **common)
-        else:
-            raise ValueError("url scheme must be http, https, grpc or grpcs")
-        return cls(transport, **kwargs)
 
     # ---- observability ---------------------------------------------------
     def on_query(self, hook: Callable[[QueryEvent], None]) -> Callable[[QueryEvent], None]:
@@ -102,7 +118,7 @@ class Client:
             except Exception:  # a broken hook must never break a query
                 log.exception("on_query hook failed")
 
-    # ---- execution -------------------------------------------------------
+    # ---- shared steps ----------------------------------------------------
     @staticmethod
     def _render(query: Any, params: Optional[Dict[str, Any]]) -> str:
         if isinstance(query, str):
@@ -112,6 +128,24 @@ class Client:
             return render_sql(compiled.sql, {**compiled.params, **(params or {})})
         raise TypeError(f"cannot execute {type(query).__name__}")
 
+    def _prepare(self, query: Any, params: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]],
+                 query_id: Optional[str], format: str) -> _Prepared:
+        sql = self._render(query, params)
+        read = is_read(sql)
+        body = sql
+        if read and not _FORMAT_RE.search(sql):
+            body = sql.rstrip().rstrip(";") + f"\nFORMAT {format}"
+        return _Prepared(sql, body, read, {**self.settings, **(settings or {})}, query_id or str(uuid.uuid4()),
+                         read and format == "JSONCompact")
+
+    def _result(self, raw: bytes, p: _Prepared) -> Result:
+        result = Result.from_json_compact(json.loads(raw), self.convert_types) if p.parse else Result.empty(raw=raw)
+        result.query_id = p.query_id
+        return result
+
+    def _attempts(self, p: _Prepared) -> int:
+        return (self.retries + 1) if (p.read or self.retry_writes) else 1
+
     def _retryable(self, e: QDKError) -> bool:
         if isinstance(e, ResultTooLarge):
             return False
@@ -119,62 +153,13 @@ class Client:
             return True
         return isinstance(e, ClickHouseError) and e.code in RETRYABLE_CODES
 
-    def _send(self, sql: str, settings: Dict[str, Any], query_id: Optional[str], retry: bool) -> "tuple[bytes, int]":
-        attempts = (self.retries + 1) if retry else 1
-        for attempt in range(1, attempts + 1):
-            try:
-                return self.transport.send(sql, settings, query_id), attempt
-            except (TransportError, ClickHouseError) as e:
-                if attempt == attempts or not self._retryable(e):
-                    e.attempts = attempt  # type: ignore[attr-defined]
-                    raise
-                delay = min(self.max_backoff, self.backoff * 2 ** (attempt - 1)) * (0.5 + random.random())
-                log.warning("query failed (attempt %d/%d): %s; retrying in %.2fs", attempt, attempts, e, delay)
-                time.sleep(delay)
-        raise AssertionError("unreachable")
+    def _delay(self, attempt: int) -> float:
+        return min(self.max_backoff, self.backoff * 2 ** (attempt - 1)) * (0.5 + random.random())
 
-    def execute(self, query: Any, params: Optional[Dict[str, Any]] = None, *,
-                settings: Optional[Dict[str, Any]] = None, query_id: Optional[str] = None,
-                format: str = "JSONCompact") -> Result:
-        """Run a str / Statement / Select. Reads return a Result; writes/DDL return an empty one.
-
-        ``format`` other than JSONCompact skips parsing and returns the bytes in ``Result.raw``.
-        """
-        sql = self._render(query, params)
-        read = is_read(sql)
-        body = sql
-        if read and not _FORMAT_RE.search(sql):
-            body = sql.rstrip().rstrip(";") + f"\nFORMAT {format}"
-        merged = {**self.settings, **(settings or {})}
-        query_id = query_id or str(uuid.uuid4())
-        start, attempts, ok, rows, error = time.perf_counter(), 1, False, 0, None
-        try:
-            raw, attempts = self._send(body, merged, query_id, retry=read or self.retry_writes)
-            if read and format == "JSONCompact":
-                result = Result.from_json_compact(json.loads(raw), self.convert_types)
-            else:
-                result = Result.empty(raw=raw)
-            result.query_id = query_id
-            ok, rows = True, len(result)
-            return result
-        except BaseException as e:
-            error = e
-            attempts = getattr(e, "attempts", attempts)
-            raise
-        finally:
-            self._emit(QueryEvent(sql, (time.perf_counter() - start) * 1000, ok, attempts, rows, query_id, error))
-
-    def scalar(self, query: Any, params: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
-        return self.execute(query, params, **kw).scalar()
-
-    def insert(self, table: Any, rows: Sequence[Any], columns: Optional[Sequence[str]] = None, *,
-               chunk_size: int = 50_000, settings: Optional[Dict[str, Any]] = None) -> int:
-        """Bulk insert via JSONEachRow. ``rows`` are dicts, or sequences matched to ``columns``."""
+    def _insert_bodies(self, table: Any, rows: Sequence[Any], columns: Optional[Sequence[str]],
+                       chunk_size: int) -> Iterator[str]:
         from .select import _name_sql
 
-        rows = list(rows)
-        if not rows:
-            return 0
         spec = getattr(table, "__table__", None)
         if isinstance(rows[0], dict):
             keys = list(columns) if columns else list(rows[0].keys())
@@ -188,13 +173,72 @@ class Client:
             if unknown:
                 raise CompileError(f"unknown column(s) for {spec.name}: {', '.join(unknown)}")
         head = f"INSERT INTO {_name_sql(table)} ({', '.join(quote_ident(n) for n in db_names)}) FORMAT JSONEachRow\n"
-        merged = {"date_time_input_format": "best_effort", **(settings or {})}
         for i in range(0, len(rows), chunk_size):
             lines = []
             for r in rows[i:i + chunk_size]:
                 values = [r[k] for k in keys] if isinstance(r, dict) else list(r)
                 lines.append(json.dumps(dict(zip(db_names, values)), default=_json_default, separators=(",", ":")))
-            self.execute(head + "\n".join(lines), settings=merged)
+            yield head + "\n".join(lines)
+
+    @staticmethod
+    def _insert_settings(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return {"date_time_input_format": "best_effort", **(settings or {})}
+
+
+class Client(_ClientCore):
+    """Synchronous client."""
+
+    @classmethod
+    def from_url(cls, url: str, **kwargs: Any) -> "Client":
+        """``http[s]://user:pass@host:8123/db`` or ``grpc[s]://user:pass@host:9100/db`` (needs the grpc extra)."""
+        return cls(_parse_url(url, asynchronous=False), **kwargs)
+
+    def _send(self, p: _Prepared) -> Tuple[bytes, int]:
+        attempts = self._attempts(p)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.transport.send(p.body, p.settings, p.query_id), attempt
+            except (TransportError, ClickHouseError) as e:
+                if attempt == attempts or not self._retryable(e):
+                    e.attempts = attempt  # type: ignore[attr-defined]
+                    raise
+                delay = self._delay(attempt)
+                log.warning("query failed (attempt %d/%d): %s; retrying in %.2fs", attempt, attempts, e, delay)
+                time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    def execute(self, query: Any, params: Optional[Dict[str, Any]] = None, *,
+                settings: Optional[Dict[str, Any]] = None, query_id: Optional[str] = None,
+                format: str = "JSONCompact") -> Result:
+        """Run a str / Statement / Select. Reads return a Result; writes/DDL return an empty one.
+
+        ``format`` other than JSONCompact skips parsing and returns the bytes in ``Result.raw``.
+        """
+        p = self._prepare(query, params, settings, query_id, format)
+        start, attempts, ok, rows, error = time.perf_counter(), 1, False, 0, None
+        try:
+            raw, attempts = self._send(p)
+            result = self._result(raw, p)
+            ok, rows = True, len(result)
+            return result
+        except BaseException as e:
+            error = e
+            attempts = getattr(e, "attempts", attempts)
+            raise
+        finally:
+            self._emit(QueryEvent(p.sql, (time.perf_counter() - start) * 1000, ok, attempts, rows, p.query_id, error))
+
+    def scalar(self, query: Any, params: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
+        return self.execute(query, params, **kw).scalar()
+
+    def insert(self, table: Any, rows: Sequence[Any], columns: Optional[Sequence[str]] = None, *,
+               chunk_size: int = 50_000, settings: Optional[Dict[str, Any]] = None) -> int:
+        """Bulk insert via JSONEachRow. ``rows`` are dicts, or sequences matched to ``columns``."""
+        rows = list(rows)
+        if not rows:
+            return 0
+        for body in self._insert_bodies(table, rows, columns, chunk_size):
+            self.execute(body, settings=self._insert_settings(settings))
         return len(rows)
 
     def ping(self) -> bool:
@@ -203,7 +247,7 @@ class Client:
         except QDKError:
             return False
 
-    # ---- async facade (runs the blocking call in a worker thread) -------
+    # ---- thread-pool facade, for sync transports used from asyncio ------
     async def aexecute(self, *args: Any, **kwargs: Any) -> Result:
         return await asyncio.get_running_loop().run_in_executor(None, lambda: self.execute(*args, **kwargs))
 
@@ -218,3 +262,70 @@ class Client:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+class AsyncClient(_ClientCore):
+    """Same API as ``Client`` with ``await``. The transport's ``send`` and ``close`` are coroutines."""
+
+    @classmethod
+    def from_url(cls, url: str, **kwargs: Any) -> "AsyncClient":
+        """``grpc[s]://…`` (grpc extra) or ``http[s]://…`` (aiohttp extra)."""
+        return cls(_parse_url(url, asynchronous=True), **kwargs)
+
+    async def _send(self, p: _Prepared) -> Tuple[bytes, int]:
+        attempts = self._attempts(p)
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self.transport.send(p.body, p.settings, p.query_id), attempt
+            except (TransportError, ClickHouseError) as e:
+                if attempt == attempts or not self._retryable(e):
+                    e.attempts = attempt  # type: ignore[attr-defined]
+                    raise
+                delay = self._delay(attempt)
+                log.warning("query failed (attempt %d/%d): %s; retrying in %.2fs", attempt, attempts, e, delay)
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
+
+    async def execute(self, query: Any, params: Optional[Dict[str, Any]] = None, *,
+                      settings: Optional[Dict[str, Any]] = None, query_id: Optional[str] = None,
+                      format: str = "JSONCompact") -> Result:
+        p = self._prepare(query, params, settings, query_id, format)
+        start, attempts, ok, rows, error = time.perf_counter(), 1, False, 0, None
+        try:
+            raw, attempts = await self._send(p)
+            result = self._result(raw, p)
+            ok, rows = True, len(result)
+            return result
+        except BaseException as e:
+            error = e
+            attempts = getattr(e, "attempts", attempts)
+            raise
+        finally:
+            self._emit(QueryEvent(p.sql, (time.perf_counter() - start) * 1000, ok, attempts, rows, p.query_id, error))
+
+    async def scalar(self, query: Any, params: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
+        return (await self.execute(query, params, **kw)).scalar()
+
+    async def insert(self, table: Any, rows: Sequence[Any], columns: Optional[Sequence[str]] = None, *,
+                     chunk_size: int = 50_000, settings: Optional[Dict[str, Any]] = None) -> int:
+        rows = list(rows)
+        if not rows:
+            return 0
+        for body in self._insert_bodies(table, rows, columns, chunk_size):
+            await self.execute(body, settings=self._insert_settings(settings))
+        return len(rows)
+
+    async def ping(self) -> bool:
+        try:
+            return (await self.scalar("SELECT 1")) == 1
+        except QDKError:
+            return False
+
+    async def close(self) -> None:
+        await self.transport.close()
+
+    async def __aenter__(self) -> "AsyncClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()

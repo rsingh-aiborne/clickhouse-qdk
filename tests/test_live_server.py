@@ -29,6 +29,42 @@ def client(request):
     c.close()
 
 
+@pytest.mark.parametrize("kind", ["http", "grpc"])
+def test_async_client_roundtrip(kind):
+    import asyncio
+
+    from clickhouse_qdk import AsyncClient
+
+    url = URLS[kind]
+    if not url:
+        pytest.skip(f"QDK_TEST_{kind.upper()}_URL not set")
+    pytest.importorskip("grpc" if kind == "grpc" else "aiohttp")
+    name = "qdk_async_" + uuid.uuid4().hex[:8]
+
+    class Row(Table, name=name, engine=MergeTree(), order_by=["id"]):
+        id = Column(t.UInt64)
+        label = Column(t.String)
+
+    async def go():
+        async with AsyncClient.from_url(url) as c:
+            if not await c.ping():
+                pytest.skip(f"{kind} server not reachable")
+            await c.execute(Row.create())
+            try:
+                assert await c.insert(Row, [{"id": i, "label": f"r{i}"} for i in range(50)]) == 50
+                counts = await asyncio.gather(*[c.scalar(select(fn.count()).from_(Row)) for _ in range(20)])
+                assert counts == [50] * 20
+                res = await c.execute(select(Row.c.label).from_(Row).where(Row.c.id == 7),
+                                      settings={"session_id": "qdk-test-" + kind} if kind == "grpc" else None)
+                assert res.scalar() == "r7"
+                with pytest.raises(ClickHouseError):
+                    await c.execute("SELECT nope FROM " + name)
+            finally:
+                await c.execute(f"DROP TABLE IF EXISTS {name}")
+
+    asyncio.run(go())
+
+
 def test_roundtrip_types_and_bulk_insert(client):
     name = "qdk_live_" + uuid.uuid4().hex[:8]
 

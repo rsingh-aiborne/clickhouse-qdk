@@ -73,6 +73,9 @@ def test_introspection():
     assert q.source is Events
     assert q.sources() == [Events, Users]
     assert q.joins[0].kind == "INNER" and q.joins[0].target is Users
+    assert q.table_attached == {"table": Events, "joined_tables": [Users]}
+    q.table_attached["joined_tables"].clear()
+    assert q.table_attached["joined_tables"] == [Users]
     assert len(q.conditions) == 1
 
 

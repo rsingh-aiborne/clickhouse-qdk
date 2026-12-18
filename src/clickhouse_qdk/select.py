@@ -156,6 +156,16 @@ class Select(_Composable):
         return [JoinSpec(*j) for j in self._joins]
 
     @property
+    def table_attached(self) -> Dict[str, Any]:
+        """Legacy view of the query's FROM and JOIN targets.
+
+        ``source`` and ``joins`` are the preferred introspection API. This
+        compatibility view keeps applications that use the older builder's
+        ``table_attached[\"table\"]`` / ``[\"joined_tables\"]`` contract working.
+        """
+        return {"table": self._from, "joined_tables": [join[2] for join in self._joins]}
+
+    @property
     def ctes(self) -> List[CTE]:
         return list(self._ctes)
 

@@ -1,13 +1,19 @@
 # Publishes to PyPI when a version tag is pushed:  git tag v0.1.0 && git push origin v0.1.0
+# Run it by hand (Actions -> publish -> Run workflow) to execute the tests only; publishing needs a v* tag.
 # Uses PyPI Trusted Publishing (no tokens). One-time setup on pypi.org:
 #   Account -> Publishing -> Add a pending publisher
 #   project: clickhouse-qdk | owner: rsingh-aiborne | repo: clickhouse-qdk
 #   workflow: publish.yml   | environment: pypi
+#
+# This repository uses SHA-256 object format, which actions/checkout does not support
+# (it initialises a SHA-1 repo and cannot fetch SHA-256 commits). A plain `git clone`
+# detects the remote's format, so it is used instead.
 name: publish
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -16,18 +22,21 @@ jobs:
       matrix:
         python: ["3.9", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 safe)
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
       - uses: astral-sh/setup-uv@v5
       - run: uv run --python ${{ matrix.python }} --with pytest --with grpcio --with protobuf python -m pytest -q
 
   publish:
     needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write   # lets PyPI verify this workflow instead of using a token
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (SHA-256 safe)
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY" .
       - uses: astral-sh/setup-uv@v5
       - name: Check tag matches package version
         run: |
